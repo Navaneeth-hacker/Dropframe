@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="data/icons/io.github.dropframe.App.svg" alt="Dropframe Logo" width="96" height="96">
+  <img src="data/icons/dropframe-wordmark.svg" alt="Dropframe" width="460">
 </p>
-
-<h1 align="center">DROPFRAME</h1>
 
 <p align="center">
   <strong>Native Linux OSINT Media Acquisition, Evidence Sealing &amp; Frame Review Suite</strong><br>
