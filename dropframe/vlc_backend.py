@@ -81,13 +81,31 @@ class VlcBackend:
         self._media = None
 
         # Keep strong references to all ctypes callbacks so Python GC never frees them!
-        self._cb_format = vlc.CallbackDecorators.VideoFormatCb(self._video_format_cb)
-        self._cb_cleanup = vlc.CallbackDecorators.VideoCleanupCb(self._video_cleanup_cb)
+        # Note: python3-vlc's VideoFormatCb mistakenly types `chroma` as c_char_p (immutable
+        # bytes copy), so memmove(chroma_ptr, b"RV32", 4) never writes back to LibVLC and
+        # causes I420 planar grayscale squeezed into the left 1/4 of the frame. Bind the
+        # raw C signature with c_void_p so LibVLC genuinely receives RV32 (BGRX).
+        self._VideoFormatCbRaw = ctypes.CFUNCTYPE(
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+        )
+        self._VideoCleanupCbRaw = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+        self._cb_format = self._VideoFormatCbRaw(self._video_format_cb)
+        self._cb_cleanup = self._VideoCleanupCbRaw(self._video_cleanup_cb)
         self._cb_lock = vlc.CallbackDecorators.VideoLockCb(self._video_lock_cb)
         self._cb_unlock = vlc.CallbackDecorators.VideoUnlockCb(self._video_unlock_cb)
         self._cb_display = vlc.CallbackDecorators.VideoDisplayCb(self._video_display_cb)
 
-        self._player.video_set_format_callbacks(self._cb_format, self._cb_cleanup)
+        set_fmt_cb = vlc.dll.libvlc_video_set_format_callbacks
+        set_fmt_cb.argtypes = [vlc.MediaPlayer, self._VideoFormatCbRaw, self._VideoCleanupCbRaw]
+        set_fmt_cb.restype = None
+        set_fmt_cb(self._player, self._cb_format, self._cb_cleanup)
         self._player.video_set_callbacks(self._cb_lock, self._cb_unlock, self._cb_display, None)
 
         ev = self._player.event_manager()
