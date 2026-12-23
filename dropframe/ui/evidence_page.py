@@ -11,11 +11,18 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk, Pango
+from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
 from ..config import Settings
-from ..evidence import DEFAULT_CASES_ROOT, DEFAULT_KEY_DIR, DEFAULT_SIGNER_ID, list_cases, verify_case
-from .queue_page import reveal_in_folder
+from ..evidence import (
+    DEFAULT_CASES_ROOT,
+    DEFAULT_KEY_DIR,
+    DEFAULT_SIGNER_ID,
+    export_case_copy,
+    list_cases,
+    verify_case,
+)
+from .queue_page import open_path_default, reveal_in_folder
 
 
 class EvidencePage(Gtk.Box):
@@ -155,6 +162,17 @@ class EvidencePage(Gtk.Box):
         verify_btn.connect("clicked", self._on_verify_clicked, cdir, st_pill)
         actions.append(verify_btn)
 
+        report_btn = Gtk.Button(label="Report")
+        report_btn.add_css_class("flat")
+        report_btn.set_sensitive(bool(cap.get("has_report")))
+        report_btn.connect("clicked", lambda _, p=str(cdir / "report.html"): open_path_default(p))
+        actions.append(report_btn)
+
+        export_btn = Gtk.Button(label="Export…")
+        export_btn.add_css_class("flat")
+        export_btn.connect("clicked", self._on_export_clicked, cdir)
+        actions.append(export_btn)
+
         folder_btn = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Open case folder")
         folder_btn.add_css_class("flat")
         folder_btn.add_css_class("circular")
@@ -224,3 +242,53 @@ class EvidencePage(Gtk.Box):
         dlg.add_response("close", "Close")
         dlg.set_default_response("close")
         dlg.choose(self.get_root(), None, None)
+
+    def _on_export_clicked(self, _btn: Gtk.Button, cdir: Path) -> None:
+        dlg = Adw.AlertDialog(
+            heading="Export Case Copy",
+            body=(
+                "Warning: captured .info.json metadata may contain HTTP headers, signed URLs, "
+                "and your IP address.\n\n"
+                "Export a REDACTED copy (recommended for sharing — labeled as NOT the signed original), "
+                "or export an unredacted copy?"
+            ),
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("original", "Unredacted Copy")
+        dlg.add_response("redacted", "Redacted Copy")
+        dlg.set_response_appearance("redacted", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("redacted")
+
+        def on_choice(d: Adw.AlertDialog, res: Gio.AsyncResult):
+            try:
+                choice = d.choose_finish(res)
+            except Exception:
+                return
+            if choice not in ("redacted", "original"):
+                return
+            self._pick_export_dest(cdir, redact=(choice == "redacted"))
+
+        dlg.choose(self.get_root(), None, on_choice)
+
+    def _pick_export_dest(self, cdir: Path, *, redact: bool) -> None:
+        fd = Gtk.FileDialog(title="Choose Export Destination Folder")
+
+        def on_done(d: Gtk.FileDialog, res: Gio.AsyncResult):
+            try:
+                folder = d.select_folder_finish(res)
+                if not folder or not folder.get_path():
+                    return
+                dest_parent = Path(folder.get_path())
+            except Exception:
+                return
+
+            def worker():
+                try:
+                    out = export_case_copy(cdir, dest_parent, redact=redact)
+                    GLib.idle_add(lambda: (self.on_toast(f"Exported to {out.name}"), reveal_in_folder(str(out)), False)[2])
+                except Exception as exc:
+                    GLib.idle_add(lambda: (self.on_toast(f"Export failed: {exc}"), False)[1])
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        fd.select_folder(self.get_root(), None, on_done)

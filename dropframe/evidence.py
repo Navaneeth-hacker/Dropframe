@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import html
 import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -722,3 +724,243 @@ def verify_case(
         "manifest": mres,
         "signature": sres,
     }
+
+
+# ── Phase 5: Static HTML Report & Redacted Export ─────────────────────────
+
+EVIDENCE_LIMITS_TEXT = (
+    "Shows files match what was signed. Does not prove content is true or when "
+    "it was captured. Not certified for court use."
+)
+
+_SENSITIVE_JSON_KEYS = frozenset({
+    "http_headers",
+    "cookies",
+    "cookie",
+    "authorization",
+    "set-cookie",
+    "x-forwarded-for",
+    "x-real-ip",
+})
+_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:sig|signature|token|expire|expires|ip|key|policy|lsig|lmt|sparams|id|ei|api_key|access_token)=)[^&#\"'\s]+",
+    re.IGNORECASE,
+)
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val if val is not None else ""), quote=True)
+
+
+def generate_report(case_dir: Path, *, redacted_banner: bool = False) -> Path:
+    """Create a self-contained static report.html (zero scripts, zero remote resources).
+
+    Must be called BEFORE build_manifest() so report.html is hashed and signed.
+    """
+    root = case_dir.resolve(strict=True)
+    cap_path = root / "capture.json"
+    if cap_path.is_symlink() or not cap_path.is_file():
+        raise ValueError("Missing capture.json; cannot generate report.")
+    cap = json.loads(cap_path.read_text(encoding="utf-8"))
+
+    # Gather file inventory (excluding report.html itself, manifest.json, manifest.json.sig)
+    all_files = assert_no_symlinks_or_escape(root)
+    rows_html: list[str] = []
+    for fp in all_files:
+        rel = fp.relative_to(root).as_posix()
+        if rel in ("report.html", "manifest.json", "manifest.json.sig"):
+            continue
+        size, digest = sha256_file(fp)
+        rows_html.append(
+            f"<tr><td class='mono'>{_esc(rel)}</td>"
+            f"<td class='num mono'>{_esc(size)}</td>"
+            f"<td class='mono hash'>{_esc(digest)}</td></tr>"
+        )
+
+    # Read optional title from first .info.json safely as escaped text only
+    remote_title = ""
+    meta_dir = root / "metadata"
+    if meta_dir.is_dir() and not meta_dir.is_symlink():
+        for mf in sorted(meta_dir.iterdir()):
+            if mf.is_symlink() or not mf.is_file() or not mf.name.lower().endswith(".info.json"):
+                continue
+            try:
+                info_obj = json.loads(mf.read_text(encoding="utf-8"))
+                if isinstance(info_obj, dict) and info_obj.get("title"):
+                    remote_title = str(info_obj["title"])[:300]
+                    break
+            except Exception:
+                continue
+
+    vers = cap.get("tool_versions") if isinstance(cap.get("tool_versions"), dict) else {}
+    ver_rows = "".join(
+        f"<tr><th>{_esc(k)}</th><td class='mono'>{_esc(v)}</td></tr>"
+        for k, v in vers.items()
+    )
+    args_text = " ".join(str(a) for a in (cap.get("ytdlp_args") or []))
+
+    banner_html = (
+        "<div class='warn'><strong>REDACTED COPY:</strong> This export has redacted metadata "
+        "(headers, signed URL parameters, and IPv4 addresses removed) and is "
+        "<strong>NOT the signed original</strong>.</div>"
+        if redacted_banner else ""
+    )
+
+    doc = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none';">
+<title>Dropframe Evidence Report — {_esc(cap.get("case_id"))}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 28px; line-height: 1.5; }}
+  .wrap {{ max-width: 980px; margin: 0 auto; }}
+  h1 {{ margin: 0 0 6px; font-size: 22px; }}
+  h2 {{ margin: 26px 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.08em; color: #8b949e; }}
+  .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }}
+  .warn {{ background: #3b1d1d; border: 1px solid #b91c1c; color: #fecaca; border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }}
+  .limits {{ background: #1c2433; border: 1px solid #14b8a6; color: #ccfbf1; border-radius: 10px; padding: 12px 16px; margin-top: 20px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #21262d; vertical-align: top; }}
+  th {{ color: #8b949e; width: 180px; font-weight: 600; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+  .num {{ text-align: right; white-space: nowrap; }}
+  .hash {{ word-break: break-all; color: #7ee787; }}
+  pre {{ background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  {banner_html}
+  <h1>Dropframe Evidence Report</h1>
+  <div class="mono" style="color:#8b949e">Case ID: {_esc(cap.get("case_id"))} · Status: {_esc(cap.get("status"))}</div>
+
+  <h2>Capture Summary</h2>
+  <div class="card">
+    <table>
+      <tr><th>Source URL</th><td class="mono">{_esc(cap.get("url"))}</td></tr>
+      <tr><th>Remote Title (untrusted)</th><td>{_esc(remote_title or "(none)")}</td></tr>
+      <tr><th>Started (UTC)</th><td class="mono">{_esc(cap.get("started_utc"))}</td></tr>
+      <tr><th>Ended (UTC)</th><td class="mono">{_esc(cap.get("ended_utc"))}</td></tr>
+      <tr><th>Exit Code</th><td class="mono">{_esc(cap.get("exit_code"))}</td></tr>
+      <tr><th>Error</th><td>{_esc(cap.get("error") or "None")}</td></tr>
+    </table>
+  </div>
+
+  <h2>Tool Versions</h2>
+  <div class="card"><table>{ver_rows}</table></div>
+
+  <h2>yt-dlp Command</h2>
+  <pre class="mono">{_esc(args_text)}</pre>
+
+  <h2>Captured Files (SHA-256)</h2>
+  <div class="card">
+    <table>
+      <tr><th>Path</th><th class="num">Size (B)</th><th>SHA-256</th></tr>
+      {"".join(rows_html)}
+    </table>
+  </div>
+
+  <div class="limits">
+    <strong>Known Limits:</strong> {_esc(EVIDENCE_LIMITS_TEXT)}
+  </div>
+</div>
+</body>
+</html>
+"""
+    report_path = root / "report.html"
+    if report_path.exists() and not report_path.is_symlink():
+        try:
+            os.chmod(report_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+    tmp = report_path.with_suffix(".html.tmp")
+    tmp.write_text(doc, encoding="utf-8")
+    tmp.replace(report_path)
+    return report_path
+
+
+def _redact_json_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            if str(k).lower() in _SENSITIVE_JSON_KEYS:
+                out[k] = "<REDACTED>"
+            else:
+                out[k] = _redact_json_value(v)
+        return out
+    if isinstance(val, list):
+        return [_redact_json_value(x) for x in val]
+    if isinstance(val, str):
+        s = redact_url_credentials(val)
+        s = _SENSITIVE_QUERY_RE.sub(r"\1<REDACTED>", s)
+        s = _IPV4_RE.sub("<REDACTED-IP>", s)
+        return s
+    return val
+
+
+def export_case_copy(
+    case_dir: Path,
+    dest_parent: Path,
+    *,
+    redact: bool = True,
+) -> Path:
+    """Export a copy of case_dir into dest_parent (never modifies the original case).
+
+    When redact=True:
+    - Redacts HTTP headers, cookies, signed URL query params, and IPv4 addresses inside metadata/*.info.json.
+    - Removes manifest.json.sig and writes REDACTED_COPY.txt so it cannot be mistaken for the signed original.
+    - Regenerates report.html with a prominent REDACTED COPY banner.
+    """
+    src = case_dir.resolve(strict=True)
+    src_files = assert_no_symlinks_or_escape(src)
+    suffix = "-redacted" if redact else "-copy"
+    dest_root = Path(dest_parent).expanduser().resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest = dest_root / f"{src.name}{suffix}"
+    if dest.exists():
+        dest = dest_root / f"{src.name}{suffix}-{secrets.token_hex(2)}"
+    dest.mkdir(parents=True, exist_ok=False)
+
+    for fp in src_files:
+        rel = fp.relative_to(src)
+        if redact and rel.as_posix() == "manifest.json.sig":
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if redact and rel.as_posix().endswith(".info.json"):
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                cleaned = _redact_json_value(obj)
+                target.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            except Exception:
+                # Fallback to line-level redaction if JSON is malformed
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                txt = _SENSITIVE_QUERY_RE.sub(r"\1<REDACTED>", txt)
+                txt = _IPV4_RE.sub("<REDACTED-IP>", txt)
+                target.write_text(txt, encoding="utf-8")
+        elif redact and rel.as_posix() == "capture.json":
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+            obj["exported_as"] = "redacted_copy_not_signed_original"
+            obj["sealed"] = False
+            obj["url"] = _redact_json_value(obj.get("url", ""))
+            obj["ytdlp_args"] = _redact_json_value(obj.get("ytdlp_args", []))
+            target.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        else:
+            shutil.copy2(fp, target)
+        # Ensure copy is writable so user/receiver can inspect it
+        os.chmod(target, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+
+    if redact:
+        (dest / "REDACTED_COPY.txt").write_text(
+            "REDACTED COPY — NOT THE SIGNED ORIGINAL\n"
+            "HTTP headers, cookies, signed URL parameters, and IPv4 addresses in metadata JSON\n"
+            "have been redacted for safer sharing. The original sealed manifest and signature\n"
+            "remain in the original Dropframe case folder.\n\n"
+            f"Limits: {EVIDENCE_LIMITS_TEXT}\n",
+            encoding="utf-8",
+        )
+        generate_report(dest, redacted_banner=True)
+
+    return dest

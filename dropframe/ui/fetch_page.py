@@ -36,6 +36,7 @@ from ..evidence import (
     build_manifest,
     capture_evidence,
     ensure_signing_key,
+    generate_report,
     sign_manifest,
 )
 from ..preview import download_thumbnail_cached, fetch_instant_preview
@@ -1097,6 +1098,8 @@ class FetchPage(Gtk.ScrolledWindow):
                     GLib.idle_add(done, False, f"Incomplete capture ({rec['case_id']}): {rec.get('error', '')}")
                     return
                 cdir = Path(rec["case_dir"])
+                GLib.idle_add(self._ev_status_lbl.set_label, "Generating report.html…")
+                generate_report(cdir)
                 GLib.idle_add(self._ev_status_lbl.set_label, "Hashing & sealing manifest…")
                 build_manifest(cdir, seal_readonly=True)
                 GLib.idle_add(self._ev_status_lbl.set_label, "Signing manifest…")
