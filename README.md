@@ -31,3 +31,7 @@ python3 main.py
 chmod +x install.sh && ./install.sh
 dropframe
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
