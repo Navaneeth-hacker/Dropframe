@@ -21,6 +21,35 @@ from ..vlc_backend import VLC_AVAILABLE, VLC_ERROR, VlcBackend, format_ms
 from .styles import load_picture_from_file, make_thumbnail_widget
 
 _SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+_ASPECT_MODES: list[tuple[str, float | None, str]] = [
+    ("Auto (Fit)", None, "contain"),
+    ("Fill (Crop)", None, "cover"),
+    ("16:9", 16.0 / 9.0, "fill"),
+    ("4:3", 4.0 / 3.0, "fill"),
+    ("21:9", 21.0 / 9.0, "fill"),
+    ("9:16", 9.0 / 16.0, "fill"),
+    ("1:1", 1.0, "fill"),
+    ("Stretch", None, "stretch"),
+]
+
+
+def _format_ratio_label(dar: float) -> str:
+    if dar <= 0:
+        return ""
+    known = [
+        (16 / 9, "16:9"),
+        (9 / 16, "9:16"),
+        (4 / 3, "4:3"),
+        (3 / 4, "3:4"),
+        (21 / 9, "21:9"),
+        (1.0, "1:1"),
+        (2.39, "2.39:1"),
+        (16 / 10, "16:10"),
+    ]
+    best = min(known, key=lambda kv: abs(dar - kv[0]))
+    if abs(dar - best[0]) < 0.08:
+        return best[1]
+    return f"{dar:.2f}:1"
 
 
 class PlayerPage(Gtk.Box):
@@ -43,6 +72,8 @@ class PlayerPage(Gtk.Box):
         self._user_seeking = False
         self._last_vol_before_mute = 80
         self._poll_source_id: int | None = None
+        self._native_dar: float = 16.0 / 9.0
+        self._has_probed_dar = False
 
         # Top now-playing bar
         self._top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -120,18 +151,29 @@ class PlayerPage(Gtk.Box):
         empty_box.append(btn_row)
         self._stage.add_named(empty_box, "empty")
 
-        # 2) Video canvas (native Gdk.MemoryTexture)
+        # 2) Video canvas (native Gdk.MemoryTexture inside ratio-locked AspectFrame)
+        self._video_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self._video_box.set_hexpand(True)
+        self._video_box.set_vexpand(True)
+        self._video_box.set_overflow(Gtk.Overflow.HIDDEN)
+
+        self._aspect_frame = Gtk.AspectFrame(xalign=0.5, yalign=0.5, ratio=16.0 / 9.0, obey_child=False)
+        self._aspect_frame.set_hexpand(True)
+        self._aspect_frame.set_vexpand(True)
+
         self._video_pic = Gtk.Picture()
         self._video_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
         self._video_pic.set_can_shrink(True)
         self._video_pic.set_hexpand(True)
         self._video_pic.set_vexpand(True)
+        self._aspect_frame.set_child(self._video_pic)
+        self._video_box.append(self._aspect_frame)
 
         # Double-click for fullscreen, single-click play/pause
         click = Gtk.GestureClick.new()
         click.connect("pressed", self._on_stage_click)
-        self._video_pic.add_controller(click)
-        self._stage.add_named(self._video_pic, "video")
+        self._video_box.add_controller(click)
+        self._stage.add_named(self._video_box, "video")
 
         # 3) Audio-only studio card
         audio_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -223,7 +265,13 @@ class PlayerPage(Gtk.Box):
         spacer = Gtk.Box(hexpand=True)
         bar.append(spacer)
 
-        # Right: speed, tracks, volume, fullscreen
+        # Right: ratio, speed, tracks, volume, fullscreen
+        self._aspect_dd = Gtk.DropDown.new_from_strings([lbl for lbl, _, _ in _ASPECT_MODES])
+        self._aspect_dd.set_selected(0)
+        self._aspect_dd.set_tooltip_text("Aspect ratio & fit")
+        self._aspect_dd.connect("notify::selected", self._on_aspect_changed)
+        bar.append(self._aspect_dd)
+
         self._speed_dd = Gtk.DropDown.new_from_strings([f"{s:g}×" for s in _SPEEDS])
         self._speed_dd.set_selected(_SPEEDS.index(1.0))
         self._speed_dd.set_tooltip_text("Playback speed")
@@ -302,6 +350,11 @@ class PlayerPage(Gtk.Box):
             gbytes = GLib.Bytes.new(data)
             texture = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.B8G8R8X8, gbytes, pitch)
             self._video_pic.set_paintable(texture)
+            if not self._has_probed_dar and w > 0 and h > 0:
+                new_dar = w / float(h)
+                if abs(new_dar - self._native_dar) > 0.01:
+                    self._native_dar = new_dar
+                    self._apply_aspect_mode()
             if self._stage.get_visible_child_name() != "video" and not self._is_audio_only:
                 self._stage.set_visible_child_name("video")
         except Exception:
@@ -331,6 +384,9 @@ class PlayerPage(Gtk.Box):
         self._codec_pill.set_label("VLC")
         self._codec_pill.set_visible(True)
         self._video_pic.set_paintable(None)
+        self._has_probed_dar = False
+        self._native_dar = 16.0 / 9.0
+        self._apply_aspect_mode()
 
         if self._is_audio_only:
             self._audio_title_lbl.set_label(p.stem)
@@ -366,17 +422,69 @@ class PlayerPage(Gtk.Box):
     def _probe_badge(self, p: Path) -> None:
         info = probe_media_file(self.settings.resolved_ffprobe(), p)
         bits = []
-        if info.get("height"):
-            bits.append(f"{info['height']}p")
+        w = int(info.get("width") or 0)
+        h = int(info.get("height") or 0)
+        dar = float(info.get("dar") or 0.0)
+        if w > 0 and h > 0:
+            bits.append(f"{w}×{h}")
+        if dar > 0:
+            ratio_lbl = _format_ratio_label(dar)
+            if ratio_lbl:
+                bits.append(ratio_lbl)
         if info.get("vcodec"):
             bits.append(info["vcodec"].upper())
         elif info.get("acodec"):
             bits.append(info["acodec"].upper())
-        if bits:
-            label = " · ".join(bits)
-            GLib.idle_add(lambda: (self._codec_pill.set_label(label), False)[1])
-            if self._is_audio_only:
-                GLib.idle_add(lambda: (self._audio_meta_lbl.set_label(f"{label} · LibVLC"), False)[1])
+
+        def apply():
+            if self._current_target != str(p):
+                return False
+            if dar > 0:
+                self._native_dar = dar
+                self._has_probed_dar = True
+                self._apply_aspect_mode()
+            if bits:
+                label = " · ".join(bits)
+                self._codec_pill.set_label(label)
+                if self._is_audio_only:
+                    self._audio_meta_lbl.set_label(f"{label} · LibVLC")
+            return False
+
+        GLib.idle_add(apply)
+
+    def _on_aspect_changed(self, _dd: Gtk.DropDown, _param) -> None:
+        self._apply_aspect_mode()
+
+    def _apply_aspect_mode(self) -> None:
+        idx = self._aspect_dd.get_selected()
+        if idx >= len(_ASPECT_MODES):
+            return
+        _lbl, fixed_ratio, fit_mode = _ASPECT_MODES[idx]
+        if fit_mode == "cover":
+            # Fill entire stage cleanly while keeping aspect ratio (crop edges)
+            self._aspect_frame.set_hexpand(True)
+            self._aspect_frame.set_vexpand(True)
+            self._aspect_frame.set_ratio(max(0.1, self._native_dar))
+            self._aspect_frame.set_obey_child(False)
+            self._video_pic.set_content_fit(Gtk.ContentFit.COVER)
+            # Detach aspect ratio lock visually by matching stage width/height via FILL
+            w = self._video_box.get_width()
+            h = self._video_box.get_height()
+            if w > 0 and h > 0:
+                self._aspect_frame.set_ratio(w / float(h))
+        elif fit_mode == "stretch":
+            w = self._video_box.get_width()
+            h = self._video_box.get_height()
+            if w > 0 and h > 0:
+                self._aspect_frame.set_ratio(w / float(h))
+            self._video_pic.set_content_fit(Gtk.ContentFit.FILL)
+        elif fit_mode == "fill" and fixed_ratio is not None:
+            self._aspect_frame.set_ratio(fixed_ratio)
+            self._video_pic.set_content_fit(Gtk.ContentFit.FILL)
+        else:
+            # Auto (Fit): exact true display aspect ratio, clean letterbox/pillarbox
+            self._aspect_frame.set_ratio(max(0.1, min(10.0, self._native_dar)))
+            self._video_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
 
     def _start_polling(self) -> None:
         if self._poll_source_id is not None:
@@ -491,6 +599,7 @@ class PlayerPage(Gtk.Box):
         self._top_bar.set_visible(not self._is_fullscreen)
         if self._on_toggle_fullscreen:
             self._on_toggle_fullscreen(self._is_fullscreen)
+        GLib.timeout_add(80, lambda: (self._apply_aspect_mode(), False)[1])
 
     def exit_fullscreen_if_active(self) -> bool:
         if self._is_fullscreen:

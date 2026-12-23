@@ -46,9 +46,10 @@ def probe_media_file(ffprobe_path: str, file_path: Path) -> dict[str, Any]:
         ffprobe_path,
         "-v", "error",
         "-show_entries", "format=duration",
-        "-show_entries", "stream=codec_type,codec_name,pix_fmt,width,height,side_data_list",
+        "-show_entries", "stream=codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,display_aspect_ratio,side_data_list",
         "-show_entries", "stream_tags=rotate",
         "-of", "json",
+        "--",
         str(file_path),
     ]
     info: dict[str, Any] = {
@@ -57,6 +58,8 @@ def probe_media_file(ffprobe_path: str, file_path: Path) -> dict[str, Any]:
         "pix_fmt": "",
         "width": 0,
         "height": 0,
+        "sar": 1.0,
+        "dar": 0.0,
         "duration": None,
     }
     try:
@@ -90,6 +93,20 @@ def probe_media_file(ffprobe_path: str, file_path: Path) -> dict[str, Any]:
                     w, h = h, w
                 info["width"] = w
                 info["height"] = h
+                sar = 1.0
+                raw_sar = str(s.get("sample_aspect_ratio") or "")
+                if ":" in raw_sar:
+                    try:
+                        sn, sd = raw_sar.split(":", 1)
+                        sn_f, sd_f = float(sn), float(sd)
+                        if sn_f > 0 and sd_f > 0:
+                            sar = sn_f / sd_f
+                    except Exception:
+                        sar = 1.0
+                if rot == 90 and sar > 0:
+                    sar = 1.0 / sar
+                info["sar"] = sar
+                info["dar"] = (w * sar) / h if (w > 0 and h > 0) else 0.0
             elif stype == "audio" and not info["acodec"]:
                 info["acodec"] = str(s.get("codec_name") or "").lower()
     except Exception:

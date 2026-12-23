@@ -55,6 +55,8 @@ class VlcBackend:
         self._width = 0
         self._height = 0
         self._pitch = 0
+        self._vis_width = 0
+        self._vis_height = 0
         self._buf: ctypes.Array | None = None
         self._buf_addr: int = 0
         self._has_video_track = False
@@ -102,18 +104,30 @@ class VlcBackend:
         w = max(1, int(width_ptr.contents.value))
         h = max(1, int(height_ptr.contents.value))
 
-        # Cap ultra-large frames to 1920px wide for silky software copy into GTK texture
-        max_w = 1920
-        if w > max_w:
-            scale = max_w / float(w)
-            w = max_w
+        # Fit within a 1920x1920 bounding box while strictly preserving aspect ratio
+        # (fixes portrait 4K / ultrawide / absurd hostile height allocations too)
+        max_dim = 1920
+        if w > max_dim or h > max_dim:
+            scale = min(max_dim / float(w), max_dim / float(h))
+            w = max(2, int(round(w * scale)))
             h = max(2, int(round(h * scale)))
 
+        # Keep even dimensions and cap total single-frame buffer to 16 MB
+        w = max(2, (w // 2) * 2)
+        h = max(2, (h // 2) * 2)
         pitch = w * 4
+        if pitch * h > 16 * 1024 * 1024:
+            scale = ((16 * 1024 * 1024) / float(pitch * h)) ** 0.5
+            w = max(2, (int(w * scale) // 2) * 2)
+            h = max(2, (int(h * scale) // 2) * 2)
+            pitch = w * 4
+
         with self._lock:
             self._width = w
             self._height = h
             self._pitch = pitch
+            self._vis_width = 0
+            self._vis_height = 0
             self._buf = ctypes.create_string_buffer(pitch * h)
             self._buf_addr = ctypes.addressof(self._buf)
             self._has_video_track = True
@@ -123,6 +137,42 @@ class VlcBackend:
         pitches_ptr.contents.value = pitch
         lines_ptr.contents.value = h
         return 1
+
+    def _resolve_visible_size(self, buf_w: int, buf_h: int) -> tuple[int, int]:
+        """Determine true visible (cropped) dimensions, stripping LibVLC macroblock padding."""
+        try:
+            vw, vh = self._player.video_get_size(0)
+        except Exception:
+            return (buf_w, buf_h)
+        if not vw or not vh:
+            return (buf_w, buf_h)
+        # Map visible size proportionally if callback scaled the buffer down
+        if vw <= buf_w and vh <= buf_h:
+            # Typical case: buffer only has small decoder alignment padding (e.g. 1920x1090 -> 1920x1080)
+            if (buf_w - vw) <= 64 and (buf_h - vh) <= 64:
+                return (vw, vh)
+        scale = min(buf_w / float(vw), buf_h / float(vh))
+        cw = max(2, min(buf_w, int(round(vw * scale))))
+        ch = max(2, min(buf_h, int(round(vh * scale))))
+        return (cw, ch)
+
+    def _crop_frame_if_padded(self, raw: bytes, buf_w: int, buf_h: int, pitch: int) -> tuple[bytes, int, int, int]:
+        vis_w, vis_h = self._resolve_visible_size(buf_w, buf_h)
+        with self._lock:
+            self._vis_width = vis_w
+            self._vis_height = vis_h
+        if vis_w == buf_w and vis_h == buf_h:
+            return raw, buf_w, buf_h, pitch
+        if vis_w == buf_w and vis_h < buf_h:
+            # Fast path: trim padded bottom rows only (zero per-row copy)
+            return raw[: vis_h * pitch], vis_w, vis_h, pitch
+        row_bytes = vis_w * 4
+        cropped = bytearray(row_bytes * vis_h)
+        for y in range(vis_h):
+            src_off = y * pitch
+            dst_off = y * row_bytes
+            cropped[dst_off : dst_off + row_bytes] = raw[src_off : src_off + row_bytes]
+        return bytes(cropped), vis_w, vis_h, row_bytes
 
     def _video_cleanup_cb(self, _opaque) -> None:
         with self._lock:
@@ -144,19 +194,24 @@ class VlcBackend:
                 return
             frame_bytes = self._buf.raw
             w, h, pitch = self._width, self._height, self._pitch
-            self._pending_frame = (frame_bytes, w, h, pitch)
             if self._frame_dirty:
+                # Store latest uncropped buffer reference; cropped when consumed
+                self._pending_frame = (frame_bytes, w, h, pitch)
                 return
             self._frame_dirty = True
+            self._pending_frame = (frame_bytes, w, h, pitch)
         self._on_frame(frame_bytes, w, h, pitch)
 
     def consume_pending_frame(self) -> tuple[bytes, int, int, int] | None:
-        """Called on the GTK main thread to pull the freshest decoded frame."""
+        """Called on the GTK main thread to pull and crop the freshest decoded frame."""
         with self._lock:
             self._frame_dirty = False
             frame = self._pending_frame
             self._pending_frame = None
-            return frame
+        if frame is None:
+            return None
+        raw, buf_w, buf_h, pitch = frame
+        return self._crop_frame_if_padded(raw, buf_w, buf_h, pitch)
 
     # ── VLC Events ─────────────────────────────────────────────────────────
 
@@ -199,6 +254,8 @@ class VlcBackend:
 
     def video_dimensions(self) -> tuple[int, int]:
         with self._lock:
+            if self._vis_width > 0 and self._vis_height > 0:
+                return (self._vis_width, self._vis_height)
             return (self._width, self._height)
 
     def toggle_play_pause(self) -> None:
