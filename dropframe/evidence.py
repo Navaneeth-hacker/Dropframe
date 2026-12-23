@@ -580,3 +580,145 @@ def verify_manifest(case_dir: Path) -> dict[str, Any]:
         "results": results,
         "error": "",
     }
+
+
+# ── Phase 3: SSH Signing & Verification (ssh-keygen -Y) ───────────────────
+
+DEFAULT_KEY_DIR = Path.home() / ".config" / "dropframe" / "evidence"
+SIGN_NAMESPACE = "dropframe"
+DEFAULT_SIGNER_ID = "dropframe-local"
+
+
+def _assert_outside_case(path: Path, case_dir: Path, label: str) -> Path:
+    resolved = path.expanduser().resolve()
+    croot = case_dir.resolve()
+    if resolved == croot or resolved.is_relative_to(croot):
+        raise ValueError(f"{label} must stay outside the case folder: {path}")
+    return resolved
+
+
+def ensure_signing_key(
+    key_dir: Path = DEFAULT_KEY_DIR,
+    signer_id: str = DEFAULT_SIGNER_ID,
+) -> tuple[Path, Path, str]:
+    """Ensure an ed25519 signing key and allowed_signers file exist outside case folders."""
+    kdir = Path(key_dir).expanduser()
+    kdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(kdir, 0o700)
+
+    priv = kdir / "evidence_ed25519"
+    pub = kdir / "evidence_ed25519.pub"
+    allowed = kdir / "allowed_signers"
+
+    if not priv.is_file():
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", signer_id, "-f", str(priv)],
+            check=True,
+            timeout=15,
+        )
+        os.chmod(priv, 0o600)
+        os.chmod(pub, 0o644)
+
+    if not allowed.is_file():
+        pub_line = pub.read_text(encoding="utf-8").strip()
+        allowed.write_text(f"{signer_id} namespaces=\"{SIGN_NAMESPACE}\" {pub_line}\n", encoding="utf-8")
+        os.chmod(allowed, 0o644)
+
+    return priv, allowed, signer_id
+
+
+def sign_manifest(case_dir: Path, key_path: Path) -> Path:
+    """Sign <case_dir>/manifest.json using ssh-keygen -Y sign -f <key> -n dropframe manifest.json."""
+    root = case_dir.resolve(strict=True)
+    manifest_path = root / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("manifest.json is missing or invalid; cannot sign.")
+    kpath = _assert_outside_case(Path(key_path), root, "Signing key")
+    if not kpath.is_file():
+        raise ValueError(f"Signing key not found: {kpath}")
+
+    sig_path = root / "manifest.json.sig"
+    if sig_path.exists() and not sig_path.is_symlink():
+        try:
+            os.chmod(sig_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+        sig_path.unlink(missing_ok=True)
+
+    # ssh-keygen -Y sign writes <file>.sig next to <file> when invoked with the filename
+    res = subprocess.run(
+        ["ssh-keygen", "-Y", "sign", "-f", str(kpath), "-n", SIGN_NAMESPACE, "manifest.json"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if res.returncode != 0 or not sig_path.is_file():
+        msg = (res.stderr or res.stdout or "").strip()[:300]
+        raise RuntimeError(f"ssh-keygen signing failed: {msg or f'exit {res.returncode}'}")
+
+    os.chmod(sig_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    return sig_path
+
+
+def verify_manifest_signature(
+    case_dir: Path,
+    allowed_signers: Path,
+    signer_id: str = DEFAULT_SIGNER_ID,
+) -> dict[str, Any]:
+    """Verify manifest.json.sig via ssh-keygen -Y verify. Returns status PASS or BAD SIGNATURE."""
+    try:
+        root = case_dir.resolve(strict=True)
+        allowed_path = _assert_outside_case(Path(allowed_signers), root, "allowed_signers")
+    except Exception as exc:
+        return {"status": "BAD SIGNATURE", "detail": str(exc)}
+
+    manifest_path = root / "manifest.json"
+    sig_path = root / "manifest.json.sig"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return {"status": "BAD SIGNATURE", "detail": "Missing or invalid manifest.json."}
+    if sig_path.is_symlink() or not sig_path.is_file():
+        return {"status": "BAD SIGNATURE", "detail": "Missing manifest.json.sig."}
+    if not allowed_path.is_file():
+        return {"status": "BAD SIGNATURE", "detail": f"Missing allowed_signers file: {allowed_path}"}
+
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        res = subprocess.run(
+            [
+                "ssh-keygen", "-Y", "verify",
+                "-f", str(allowed_path),
+                "-I", signer_id,
+                "-n", SIGN_NAMESPACE,
+                "-s", str(sig_path),
+            ],
+            input=manifest_bytes,
+            capture_output=True,
+            timeout=15,
+        )
+        out = ((res.stdout or b"") + (res.stderr or b"")).decode("utf-8", errors="ignore").strip()
+        if res.returncode == 0:
+            return {"status": "PASS", "detail": out or "Good signature."}
+        return {"status": "BAD SIGNATURE", "detail": out or f"ssh-keygen verify exited {res.returncode}"}
+    except Exception as exc:
+        return {"status": "BAD SIGNATURE", "detail": str(exc)}
+
+
+def verify_case(
+    case_dir: Path,
+    allowed_signers: Path | None = None,
+    signer_id: str = DEFAULT_SIGNER_ID,
+) -> dict[str, Any]:
+    """Run full integrity + SSH signature verification on a case directory."""
+    mres = verify_manifest(case_dir)
+    if allowed_signers is None:
+        allowed_signers = DEFAULT_KEY_DIR / "allowed_signers"
+    sres = verify_manifest_signature(case_dir, allowed_signers, signer_id)
+    overall = "PASS" if (mres["overall"] == "PASS" and sres["status"] == "PASS") else (
+        "BAD SIGNATURE" if sres["status"] != "PASS" else "FAIL"
+    )
+    return {
+        "overall": overall,
+        "manifest": mres,
+        "signature": sres,
+    }
