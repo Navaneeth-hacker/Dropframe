@@ -1,0 +1,384 @@
+"""Evidence Mode core engine for Dropframe (Phase 1: forensic-style capture).
+
+Design principles:
+- Generated local case IDs under ~/Dropframe-Cases/<case-id>/ (never built from remote titles).
+- Raw untouched capture: --ignore-config, --fixup never, --no-overwrites, --no-mtime,
+  --write-info-json, --write-thumbnail, -f "bv*,ba", "--" before URL.
+- No merging, remuxing, transcoding, trimming, or metadata/tag embedding.
+- No secrets (cookies / proxy passwords / URL userinfo) stored in capture.json.
+- Failed or cancelled captures are recorded as status="incomplete" and never sealed.
+- Symlinks and paths escaping the case directory are strictly rejected.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse, urlunparse
+
+from .config import Settings
+
+DEFAULT_CASES_ROOT = Path.home() / "Dropframe-Cases"
+_SAFE_CASE_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def generate_case_id() -> str:
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{ts}-{secrets.token_hex(4)}"
+
+
+def is_safe_case_id(case_id: str) -> bool:
+    return bool(_SAFE_CASE_ID_RE.fullmatch(case_id or ""))
+
+
+def is_path_inside_case_dir(path: Path, cases_root: Path = DEFAULT_CASES_ROOT) -> bool:
+    """Return True if path resolves inside cases_root (used to protect case files from Library deletion)."""
+    try:
+        root = cases_root.expanduser().resolve()
+        cand = path.expanduser().resolve()
+        return cand == root or cand.is_relative_to(root)
+    except Exception:
+        return False
+
+
+def validate_capture_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw or len(raw) > 2048:
+        raise ValueError("URL must be non-empty and under 2048 characters.")
+    if _CONTROL_CHARS_RE.search(raw):
+        raise ValueError("URL contains disallowed control characters.")
+    if raw.startswith("-"):
+        raise ValueError("URL must not start with '-'.")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Evidence Mode only accepts http:// or https:// URLs.")
+    return raw
+
+
+def redact_url_credentials(url: str) -> str:
+    """Strip any user:pass@ credentials from a URL before logging into capture.json."""
+    try:
+        p = urlparse(url)
+        if p.username is not None or p.password is not None:
+            host = p.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"***:***@{host}"
+            if p.port is not None:
+                netloc = f"{netloc}:{p.port}"
+            return urlunparse((p.scheme, netloc, p.path, p.params, p.query, p.fragment))
+    except Exception:
+        pass
+    return url
+
+
+def sanitize_args_for_log(args: list[str]) -> list[str]:
+    """Ensure cookies paths and proxy/URL passwords never appear in capture.json."""
+    out: list[str] = []
+    redact_next: str | None = None
+    for tok in args:
+        if redact_next == "cookies":
+            out.append("<redacted-cookies-file>")
+            redact_next = None
+            continue
+        if redact_next == "proxy":
+            out.append(redact_url_credentials(tok))
+            redact_next = None
+            continue
+        if tok == "--cookies":
+            out.append(tok)
+            redact_next = "cookies"
+            continue
+        if tok == "--proxy":
+            out.append(tok)
+            redact_next = "proxy"
+            continue
+        if tok.startswith("--cookies="):
+            out.append("--cookies=<redacted-cookies-file>")
+            continue
+        if tok.startswith("--proxy="):
+            out.append("--proxy=" + redact_url_credentials(tok.split("=", 1)[1]))
+            continue
+        if tok.startswith(("http://", "https://", "socks4://", "socks5://", "socks5h://")):
+            out.append(redact_url_credentials(tok))
+            continue
+        out.append(tok)
+    return out
+
+
+def assert_no_symlinks_or_escape(case_dir: Path) -> list[Path]:
+    """Walk case_dir without following symlinks; raise ValueError on any symlink or escape."""
+    root = case_dir.resolve(strict=True)
+    if case_dir.is_symlink():
+        raise ValueError(f"Case directory itself is a symlink: {case_dir}")
+
+    collected: list[Path] = []
+    for cur, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_p = Path(cur)
+        for d in dirnames:
+            dp = cur_p / d
+            if dp.is_symlink():
+                raise ValueError(f"Refusing symlink directory inside case: {dp}")
+            if not dp.resolve().is_relative_to(root):
+                raise ValueError(f"Directory escapes case folder: {dp}")
+        for fn in filenames:
+            fp = cur_p / fn
+            if fp.is_symlink():
+                raise ValueError(f"Refusing symlink file inside case: {fp}")
+            if not fp.resolve().is_relative_to(root):
+                raise ValueError(f"File escapes case folder: {fp}")
+            collected.append(fp)
+    return sorted(collected)
+
+
+def _probe_version(cmd: list[str]) -> str:
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=6)
+        first = out.splitlines()[0].strip() if out else ""
+        return first[:160] or "unknown"
+    except Exception:
+        return "unavailable"
+
+
+def collect_tool_versions(settings: Settings) -> dict[str, str]:
+    return {
+        "yt_dlp": _probe_version([settings.resolved_ytdlp(), "--version"]),
+        "ffmpeg": _probe_version([settings.resolved_ffmpeg(), "-version"]),
+        "ffprobe": _probe_version([settings.resolved_ffprobe(), "-version"]),
+        "ssh_keygen": _probe_version(["ssh-keygen", "-V"]),
+        "python": _probe_version(["python3", "--version"]),
+    }
+
+
+def _kill_proc_group(proc: subprocess.Popen | None) -> None:
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def build_evidence_ytdlp_args(
+    settings: Settings,
+    case_dir: Path,
+    url: str,
+) -> list[str]:
+    """Build strict forensic yt-dlp command with zero post-processing or remote filenames."""
+    media_dir = case_dir / "media"
+    meta_dir = case_dir / "metadata"
+
+    args = [
+        settings.resolved_ytdlp(),
+        "--ignore-config",
+        "--no-playlist",
+        "--no-color",
+        "--newline",
+        "--restrict-filenames",
+        "--fixup", "never",
+        "--no-overwrites",
+        "--no-mtime",
+        "--write-info-json",
+        "--write-thumbnail",
+        "-f", "bv*,ba",
+        "-P", f"home:{media_dir}",
+        "-P", f"infojson:{meta_dir}",
+        "-P", f"thumbnail:{meta_dir}",
+        "-o", "capture.%(format_id)s.%(ext)s",
+        "-o", "infojson:capture.%(format_id)s.%(ext)s",
+        "-o", "thumbnail:capture.%(format_id)s.%(ext)s",
+    ]
+    if settings.proxy_url.strip():
+        args.extend(["--proxy", settings.proxy_url.strip()])
+    args.extend(["--", url])
+    return args
+
+
+def _relocate_metadata_files(case_dir: Path) -> None:
+    """Safety net: move any sidecar .info.json or thumbnail accidentally written to media/ into metadata/."""
+    media_dir = case_dir / "media"
+    meta_dir = case_dir / "metadata"
+    for p in list(media_dir.iterdir()):
+        if p.is_symlink() or not p.is_file():
+            continue
+        name_l = p.name.lower()
+        if name_l.endswith(".info.json") or name_l.endswith((".jpg", ".jpeg", ".png", ".webp")):
+            dest = meta_dir / p.name
+            if not dest.exists():
+                p.replace(dest)
+
+
+def capture_evidence(
+    settings: Settings,
+    url: str,
+    *,
+    cases_root: Path = DEFAULT_CASES_ROOT,
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+    timeout_sec: int = 300,
+) -> dict[str, Any]:
+    """Capture untrusted online media into an isolated case folder under cases_root.
+
+    Returns capture metadata dict (also written to <case_dir>/capture.json).
+    On failure or cancellation, marks status="incomplete" and never seals.
+    """
+    clean_url = validate_capture_url(url)
+    root = Path(cases_root).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise ValueError("Cases root must not be a symlink.")
+
+    case_id = generate_case_id()
+    case_dir = root / case_id
+    media_dir = case_dir / "media"
+    meta_dir = case_dir / "metadata"
+    media_dir.mkdir(parents=True, exist_ok=False)
+    meta_dir.mkdir(parents=True, exist_ok=False)
+
+    started_utc = utc_now_iso()
+    versions = collect_tool_versions(settings)
+    cmd = build_evidence_ytdlp_args(settings, case_dir, clean_url)
+    logged_args = sanitize_args_for_log(cmd)
+
+    record: dict[str, Any] = {
+        "schema_version": 1,
+        "case_id": case_id,
+        "case_dir": str(case_dir),
+        "url": redact_url_credentials(clean_url),
+        "status": "incomplete",
+        "sealed": False,
+        "started_utc": started_utc,
+        "ended_utc": None,
+        "tool_versions": versions,
+        "ytdlp_args": logged_args,
+        "exit_code": None,
+        "error": "",
+    }
+    _write_json_atomic(case_dir / "capture.json", record)
+
+    if on_status:
+        on_status(f"Capturing into {case_id}…")
+
+    proc: subprocess.Popen | None = None
+    stderr_tail: list[str] = []
+    cancelled = False
+    timed_out = False
+
+    try:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Cancelled.")
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            text=True,
+            bufsize=1,
+        )
+
+        def _watch():
+            nonlocal cancelled, timed_out
+            import time
+            deadline = time.monotonic() + timeout_sec
+            while proc and proc.poll() is None:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    _kill_proc_group(proc)
+                    return
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    _kill_proc_group(proc)
+                    return
+                time.sleep(0.15)
+
+        wt = threading.Thread(target=_watch, daemon=True)
+        wt.start()
+
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            s = line.strip()
+            if not s:
+                continue
+            stderr_tail.append(s)
+            if len(stderr_tail) > 15:
+                stderr_tail.pop(0)
+
+        rc = proc.wait()
+        record["exit_code"] = rc
+
+        if cancelled or (cancel_event and cancel_event.is_set()):
+            raise RuntimeError("Capture cancelled by user.")
+        if timed_out:
+            raise RuntimeError(f"Capture timed out after {timeout_sec}s.")
+        if rc != 0:
+            raise RuntimeError("\n".join(stderr_tail[-4:]) or f"yt-dlp exited with code {rc}")
+
+        _relocate_metadata_files(case_dir)
+        files = assert_no_symlinks_or_escape(case_dir)
+        media_files = [f for f in files if f.parent == media_dir and not f.name.endswith((".part", ".ytdl"))]
+        if not media_files:
+            raise RuntimeError("yt-dlp finished without writing any media file.")
+
+        record["status"] = "complete"
+        record["error"] = ""
+    except Exception as exc:
+        record["status"] = "incomplete"
+        record["sealed"] = False
+        record["error"] = str(exc)[:400]
+    finally:
+        if proc is not None and proc.poll() is None:
+            _kill_proc_group(proc)
+        record["ended_utc"] = utc_now_iso()
+        _write_json_atomic(case_dir / "capture.json", record)
+
+    return record
+
+
+def list_cases(cases_root: Path = DEFAULT_CASES_ROOT) -> list[dict[str, Any]]:
+    """List local Evidence cases safely without following symlinks."""
+    root = Path(cases_root).expanduser()
+    if not root.is_dir() or root.is_symlink():
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in sorted(root.iterdir(), reverse=True):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        cap_file = entry / "capture.json"
+        if cap_file.is_symlink() or not cap_file.is_file():
+            continue
+        try:
+            cap = json.loads(cap_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(cap, dict):
+            continue
+        cap["case_dir"] = str(entry)
+        cap["case_id"] = str(cap.get("case_id") or entry.name)
+        cap["has_manifest"] = (entry / "manifest.json").is_file() and not (entry / "manifest.json").is_symlink()
+        cap["has_signature"] = (entry / "manifest.json.sig").is_file() and not (entry / "manifest.json.sig").is_symlink()
+        cap["has_report"] = (entry / "report.html").is_file() and not (entry / "report.html").is_symlink()
+        out.append(cap)
+    return out
