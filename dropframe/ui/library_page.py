@@ -16,6 +16,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from ..config import ALL_MEDIA_EXTS, AUDIO_EXTS, IMAGE_EXTS, Settings, VIDEO_EXTS, format_duration, format_size
+from ..evidence import is_path_inside_case_dir
 from ..media_tools import get_local_media_thumbnail, probe_media_file
 from .queue_page import open_path_default, reveal_in_folder
 from .styles import load_picture_from_file, make_thumbnail_widget
@@ -319,6 +320,9 @@ class LibraryPage(Gtk.Box):
             self.on_toast("Copied file path to clipboard")
 
     def _confirm_trash(self, file_path: Path) -> None:
+        if is_path_inside_case_dir(file_path):
+            self.on_toast("Protected: Evidence case files cannot be trashed from Library.")
+            return
         dlg = Adw.AlertDialog(
             heading="Move file to Trash?",
             body=f"“{file_path.name}” will be moved to your system Trash.",

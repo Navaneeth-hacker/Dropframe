@@ -29,6 +29,15 @@ from ..config import (
     sanitize_filename,
 )
 from ..engine import DownloadJob, DropframeEngine
+from ..evidence import (
+    DEFAULT_CASES_ROOT,
+    DEFAULT_KEY_DIR,
+    DEFAULT_SIGNER_ID,
+    build_manifest,
+    capture_evidence,
+    ensure_signing_key,
+    sign_manifest,
+)
 from ..preview import download_thumbnail_cached, fetch_instant_preview
 from .styles import load_picture_from_file, make_thumbnail_widget
 
@@ -58,6 +67,8 @@ class FetchPage(Gtk.ScrolledWindow):
         self._playlist_checks: list[tuple[Gtk.CheckButton, dict[str, Any]]] = []
         self._last_clip_url = ""
         self._mode = "video"  # video | audio | thumbnail
+        self._ev_cancel: threading.Event | None = None
+        self._on_goto_cases: Callable[[], None] | None = None
 
         clamp = Adw.Clamp(maximum_size=820, tightening_threshold=580)
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
@@ -139,6 +150,28 @@ class FetchPage(Gtk.ScrolledWindow):
         self._analyze_btn.connect("clicked", lambda _: self.start_probe())
         url_card.append(self._analyze_btn)
         root.append(url_card)
+
+        # Evidence Mode toggle row
+        ev_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ev_bar.set_halign(Gtk.Align.CENTER)
+        self._ev_toggle = Gtk.ToggleButton(label="Evidence Mode")
+        self._ev_toggle.add_css_class("df-filter-chip")
+        self._ev_toggle.set_tooltip_text("Capture raw untouched streams into ~/Dropframe-Cases/ with SHA-256 manifest and SSH signature")
+        self._ev_toggle.connect("toggled", self._on_ev_toggle)
+        self._ev_hint_lbl = Gtk.Label(label="Normal download mode")
+        self._ev_hint_lbl.add_css_class("df-meta")
+        self._ev_status_lbl = Gtk.Label(label="")
+        self._ev_status_lbl.add_css_class("caption")
+        self._ev_status_lbl.add_css_class("df-mono")
+        self._ev_cancel_btn = Gtk.Button(label="Cancel Capture")
+        self._ev_cancel_btn.add_css_class("flat")
+        self._ev_cancel_btn.set_visible(False)
+        self._ev_cancel_btn.connect("clicked", self._on_ev_cancel)
+        ev_bar.append(self._ev_toggle)
+        ev_bar.append(self._ev_hint_lbl)
+        ev_bar.append(self._ev_status_lbl)
+        ev_bar.append(self._ev_cancel_btn)
+        root.append(ev_bar)
 
         # Subtle watch+playlist prompt
         self._pl_hint_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -545,6 +578,9 @@ class FetchPage(Gtk.ScrolledWindow):
     # ── Probing ────────────────────────────────────────────────────────
 
     def start_probe(self, *, force_playlist: bool = False) -> None:
+        if self._ev_toggle.get_active():
+            self._start_evidence_capture()
+            return
         url = self._url_entry.get_text().strip()
         if not is_valid_url(url):
             self._show_error("Please enter a valid http:// or https:// media link.")
@@ -1013,3 +1049,75 @@ class FetchPage(Gtk.ScrolledWindow):
     def _show_error(self, message: str) -> None:
         self._error_lbl.set_label(message)
         self._error_box.set_visible(True)
+
+    # ── Evidence Mode Capture (runs off GTK main thread) ───────────────
+
+    def set_goto_cases_callback(self, cb: Callable[[], None]) -> None:
+        self._on_goto_cases = cb
+
+    def _on_ev_toggle(self, btn: Gtk.ToggleButton) -> None:
+        on = btn.get_active()
+        self._analyze_btn.set_label("Capture Evidence" if on else "Analyze")
+        self._ev_hint_lbl.set_label(
+            "Raw capture (no merge/remux) → SHA-256 manifest → SSH sign" if on else "Normal download mode"
+        )
+        if on:
+            self._result_card.set_visible(False)
+            self._playlist_card.set_visible(False)
+            self._pl_hint_box.set_visible(False)
+
+    def _on_ev_cancel(self, _btn: Gtk.Button) -> None:
+        if self._ev_cancel is not None:
+            self._ev_cancel.set()
+
+    def _start_evidence_capture(self) -> None:
+        url = self._url_entry.get_text().strip()
+        if not is_valid_url(url):
+            self._show_error("Please enter a valid http:// or https:// URL for Evidence capture.")
+            return
+        self._error_box.set_visible(False)
+        self._clip_banner.set_visible(False)
+        self._ev_cancel = threading.Event()
+        cancel_ev = self._ev_cancel
+        self._analyze_btn.set_sensitive(False)
+        self._analyze_btn.set_label("Capturing…")
+        self._ev_cancel_btn.set_visible(True)
+        self._ev_status_lbl.set_label("Starting capture…")
+
+        def worker():
+            try:
+                rec = capture_evidence(
+                    self.settings,
+                    url,
+                    cases_root=DEFAULT_CASES_ROOT,
+                    cancel_event=cancel_ev,
+                    on_status=lambda msg: GLib.idle_add(self._ev_status_lbl.set_label, msg),
+                )
+                if rec["status"] != "complete":
+                    GLib.idle_add(done, False, f"Incomplete capture ({rec['case_id']}): {rec.get('error', '')}")
+                    return
+                cdir = Path(rec["case_dir"])
+                GLib.idle_add(self._ev_status_lbl.set_label, "Hashing & sealing manifest…")
+                build_manifest(cdir, seal_readonly=True)
+                GLib.idle_add(self._ev_status_lbl.set_label, "Signing manifest…")
+                priv, _allowed, _sid = ensure_signing_key(DEFAULT_KEY_DIR, DEFAULT_SIGNER_ID)
+                sign_manifest(cdir, priv)
+                GLib.idle_add(done, True, f"Sealed & signed case {rec['case_id']}")
+            except Exception as exc:
+                GLib.idle_add(done, False, f"Evidence capture failed: {exc}")
+
+        def done(ok: bool, msg: str):
+            self._ev_cancel = None
+            self._analyze_btn.set_sensitive(True)
+            self._analyze_btn.set_label("Capture Evidence" if self._ev_toggle.get_active() else "Analyze")
+            self._ev_cancel_btn.set_visible(False)
+            self._ev_status_lbl.set_label("")
+            if ok:
+                self.on_toast(msg)
+                if self._on_goto_cases:
+                    self._on_goto_cases()
+            else:
+                self._show_error(msg)
+            return False
+
+        threading.Thread(target=worker, daemon=True).start()

@@ -13,6 +13,7 @@ from .. import APP_ID, APP_NAME, APP_TAGLINE, APP_VERSION
 from ..config import Settings, save_settings
 from ..engine import DownloadJob, DropframeEngine
 from .fetch_page import FetchPage
+from .evidence_page import EvidencePage
 from .library_page import LibraryPage
 from .player_view import PlayerPage
 from .preferences import DropframePreferences
@@ -97,6 +98,13 @@ class DropframeWindow(Adw.ApplicationWindow):
             on_toast=self.show_toast,
             on_toggle_fullscreen=self._set_player_fullscreen,
         )
+        self._evidence_page = EvidencePage(
+            settings=self.settings,
+            on_toast=self.show_toast,
+        )
+        self._fetch_page.set_goto_cases_callback(
+            lambda: self._view_stack.set_visible_child_name("cases")
+        )
 
         self._view_stack.add_titled_with_icon(self._fetch_page, "fetch", "Fetch", "insert-link-symbolic")
         self._queue_stack_page = self._view_stack.add_titled_with_icon(
@@ -104,6 +112,7 @@ class DropframeWindow(Adw.ApplicationWindow):
         )
         self._view_stack.add_titled_with_icon(self._library_page, "library", "Library", "folder-videos-symbolic")
         self._view_stack.add_titled_with_icon(self._player_page, "player", "Player", "multimedia-player-symbolic")
+        self._view_stack.add_titled_with_icon(self._evidence_page, "cases", "Cases", "security-high-symbolic")
 
         self._view_stack.connect("notify::visible-child-name", self._on_tab_changed)
 
@@ -157,6 +166,8 @@ class DropframeWindow(Adw.ApplicationWindow):
             self._library_page.refresh()
         elif name == "queue":
             self._queue_page.refresh_all()
+        elif name == "cases":
+            self._evidence_page.refresh()
 
     def _on_engine_update(self, job: DownloadJob | None) -> None:
         def apply():
