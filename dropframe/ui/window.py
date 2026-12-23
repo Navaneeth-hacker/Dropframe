@@ -223,8 +223,19 @@ class DropframeWindow(Adw.ApplicationWindow):
             application_name=APP_NAME,
             application_icon=APP_ID,
             version=APP_VERSION,
-            comments=APP_TAGLINE.replace("&", "&amp;") + "\nPowered by yt-dlp and FFmpeg.",
-            license_type=Gtk.License.MIT_X11,
+            comments=APP_TAGLINE.replace("&", "&amp;") + "\nUses yt-dlp, FFmpeg, and LibVLC.",
+            copyright="© 2026 Navaneeth. All rights reserved.",
+            license_type=Gtk.License.CUSTOM,
+            license=(
+                "Dropframe is free to use, NOT open source.\n\n"
+                "Copyright (c) 2026 Navaneeth. All rights reserved.\n"
+                "You may install and use this software free of charge, but you may not "
+                "copy, modify, redistribute, rebrand, or sell Dropframe or its source code "
+                "without written permission from the copyright holder.\n\n"
+                "Provided \"AS IS\" without warranty of any kind.\n"
+                "Separately installed third-party tools (yt-dlp, FFmpeg, LibVLC, GTK 4, "
+                "Libadwaita, requests, OpenSSH) remain under their own licenses."
+            ),
         )
         dlg.present(self)
 
