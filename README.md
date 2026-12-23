@@ -31,10 +31,3 @@ python3 main.py
 chmod +x install.sh && ./install.sh
 dropframe
 ```
-
-## License
-
-**Free to Use — Proprietary (Not Open Source).**
-Copyright © 2026 Navaneeth. All rights reserved.
-
-Dropframe may be installed and used free of charge, but copying, modifying, redistributing, rebranding, or selling Dropframe or its source code without written permission is prohibited. See [LICENSE](LICENSE) for full terms and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party runtime components (`yt-dlp`, `FFmpeg`, `LibVLC`, `GTK 4`, `Libadwaita`, `requests`, `OpenSSH`).
