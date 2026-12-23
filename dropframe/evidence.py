@@ -13,11 +13,13 @@ Design principles:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import threading
 from pathlib import Path
@@ -382,3 +384,199 @@ def list_cases(cases_root: Path = DEFAULT_CASES_ROOT) -> list[dict[str, Any]]:
         cap["has_report"] = (entry / "report.html").is_file() and not (entry / "report.html").is_symlink()
         out.append(cap)
     return out
+
+
+# ── Phase 2: SHA-256 Manifest, Verification & Read-Only Sealing ────────────
+
+_EXCLUDED_FROM_MANIFEST = frozenset({"manifest.json", "manifest.json.sig"})
+
+
+def sha256_file(path: Path) -> tuple[int, str]:
+    """Compute (size_bytes, sha256_hex) opening with O_NOFOLLOW to avoid symlink races."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    h = hashlib.sha256()
+    total = 0
+    try:
+        with os.fdopen(fd, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                total += len(chunk)
+    except Exception:
+        raise
+    return total, h.hexdigest()
+
+
+def _validate_manifest_relpath(rel: str, root: Path) -> Path:
+    if not isinstance(rel, str) or not rel or rel.startswith(("/", "\\")) or "\x00" in rel:
+        raise ValueError(f"Invalid manifest path: {rel!r}")
+    parts = Path(rel).parts
+    if any(p in ("..", "") for p in parts):
+        raise ValueError(f"Escaping manifest path: {rel!r}")
+    target = (root / rel)
+    if target.is_symlink():
+        raise ValueError(f"Symlink at manifest path: {rel!r}")
+    if not target.resolve().is_relative_to(root):
+        raise ValueError(f"Manifest path escapes case folder: {rel!r}")
+    return target
+
+
+def set_files_readonly(case_dir: Path) -> None:
+    """Set all files inside case_dir read-only (0444)."""
+    files = assert_no_symlinks_or_escape(case_dir)
+    for fp in files:
+        os.chmod(fp, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+
+def build_manifest(case_dir: Path, *, seal_readonly: bool = True) -> dict[str, Any]:
+    """Hash every file in case_dir except manifest.json and manifest.json.sig.
+
+    Refuses to seal incomplete captures.
+    """
+    root = case_dir.resolve(strict=True)
+    cap_path = root / "capture.json"
+    if cap_path.is_symlink() or not cap_path.is_file():
+        raise ValueError("Missing capture.json; cannot build manifest.")
+    cap = json.loads(cap_path.read_text(encoding="utf-8"))
+    if cap.get("status") != "complete":
+        raise ValueError("Refusing to seal an incomplete capture.")
+
+    # Mark sealed in capture.json before hashing it so the hash covers final state
+    if not cap.get("sealed"):
+        cap["sealed"] = True
+        cap["sealed_utc"] = utc_now_iso()
+        if cap_path.exists():
+            try:
+                os.chmod(cap_path, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+        _write_json_atomic(cap_path, cap)
+
+    all_files = assert_no_symlinks_or_escape(root)
+    entries: list[dict[str, Any]] = []
+    for fp in all_files:
+        rel = fp.relative_to(root).as_posix()
+        if rel in _EXCLUDED_FROM_MANIFEST:
+            continue
+        size, digest = sha256_file(fp)
+        entries.append({"path": rel, "size": size, "sha256": digest})
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "case_id": str(cap.get("case_id") or root.name),
+        "created_utc": utc_now_iso(),
+        "algorithm": "sha256",
+        "files": entries,
+    }
+    manifest_path = root / "manifest.json"
+    if manifest_path.exists() and not manifest_path.is_symlink():
+        try:
+            os.chmod(manifest_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+    _write_json_atomic(manifest_path, manifest)
+
+    if seal_readonly:
+        set_files_readonly(root)
+    return manifest
+
+
+def verify_manifest(case_dir: Path) -> dict[str, Any]:
+    """Verify every file in case_dir against manifest.json.
+
+    Returns dict with:
+      overall: "PASS" | "FAIL"
+      counts: {"PASS": n, "MODIFIED": n, "MISSING": n, "ADDED": n}
+      results: [{"path": str, "status": str, "detail": str}, ...]
+      error: str
+    """
+    counts = {"PASS": 0, "MODIFIED": 0, "MISSING": 0, "ADDED": 0}
+    results: list[dict[str, str]] = []
+
+    try:
+        root = case_dir.resolve(strict=True)
+        actual_files = assert_no_symlinks_or_escape(root)
+    except Exception as exc:
+        return {
+            "overall": "FAIL",
+            "counts": counts,
+            "results": results,
+            "error": str(exc),
+        }
+
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return {
+            "overall": "FAIL",
+            "counts": counts,
+            "results": results,
+            "error": "Missing or invalid manifest.json.",
+        }
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entries = manifest.get("files")
+        if not isinstance(entries, list):
+            raise ValueError("manifest.json 'files' must be a list.")
+    except Exception as exc:
+        return {
+            "overall": "FAIL",
+            "counts": counts,
+            "results": results,
+            "error": f"Corrupt manifest.json: {exc}",
+        }
+
+    expected_paths: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        rel = item.get("path", "")
+        exp_size = item.get("size")
+        exp_hash = str(item.get("sha256") or "").lower()
+        try:
+            fp = _validate_manifest_relpath(rel, root)
+        except ValueError as exc:
+            counts["MODIFIED"] += 1
+            results.append({"path": str(rel), "status": "MODIFIED", "detail": str(exc)})
+            continue
+
+        expected_paths.add(rel)
+        if not fp.is_file():
+            counts["MISSING"] += 1
+            results.append({"path": rel, "status": "MISSING", "detail": "File removed from case."})
+            continue
+        try:
+            act_size, act_hash = sha256_file(fp)
+        except Exception as exc:
+            counts["MODIFIED"] += 1
+            results.append({"path": rel, "status": "MODIFIED", "detail": f"Unreadable: {exc}"})
+            continue
+
+        if act_size == exp_size and act_hash == exp_hash:
+            counts["PASS"] += 1
+            results.append({"path": rel, "status": "PASS", "detail": f"{act_size} B"})
+        else:
+            counts["MODIFIED"] += 1
+            results.append({
+                "path": rel,
+                "status": "MODIFIED",
+                "detail": f"Expected {exp_hash[:12]}… ({exp_size} B), got {act_hash[:12]}… ({act_size} B)",
+            })
+
+    for fp in actual_files:
+        rel = fp.relative_to(root).as_posix()
+        if rel in _EXCLUDED_FROM_MANIFEST or rel in expected_paths:
+            continue
+        counts["ADDED"] += 1
+        results.append({"path": rel, "status": "ADDED", "detail": "Unexpected extra file in case."})
+
+    overall = "PASS" if (counts["MODIFIED"] == 0 and counts["MISSING"] == 0 and counts["ADDED"] == 0) else "FAIL"
+    return {
+        "overall": overall,
+        "counts": counts,
+        "results": results,
+        "error": "",
+    }
